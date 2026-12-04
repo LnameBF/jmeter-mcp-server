@@ -51,8 +51,8 @@ AI 客户端（Cursor / Claude Desktop / Windsurf / T3 Code）
 
 | 工具名 | 功能说明 | 常用参数 |
 | --- | --- | --- |
-| `start_test_run` | 异步启动压测（立即返回 `runId`，不阻塞超时），支持通过 `executionTarget` 选择本机或远程节点发流 | `jmxPath`, `runName`, `executionTarget` (`local`/`remote`), `jmeterProperties`, `maxHeapMb` |
-| `get_execution_config` | 查看当前默认执行模式、安全护栏配置及远程压测节点连通性/健康状态 | 无 |
+| `start_test_run` | 异步启动压测（立即返回 `runId`，不阻塞超时），支持通过 `executionTarget` 选择本机或远程发流，以及通过 `engineMode` 选择内置引擎或本机已安装 JMeter（含第三方插件） | `jmxPath`, `runName`, `executionTarget` (`local`/`remote`), `engineMode` (`embedded`/`external`), `jmeterProperties`, `maxHeapMb` |
+| `get_execution_config` | 查看当前默认执行模式、引擎模式（内置/外部 JMeter 可用状态）、安全护栏配置及远程压测节点连通性 | 无 |
 | `get_test_status` | 查询指定 `runId` 的实时/最终状态（TPS、平均/最小/最大延迟、错误率、活跃线程数、JTL 路径）；远程任务完成后自动同步 JTL 到本地 | `runId` |
 | `list_test_runs` | 按时间倒序列出运行中与历史压测任务（含本地与远程） | `limit` |
 | `stop_test_run` | 优雅停止（默认）或强制终止（`force=true`）正在运行的本地或远程压测 | `runId`, `force` |
@@ -98,6 +98,9 @@ Windows 下可使用 `.\gradlew.bat test installDist`。
 
 打包完成后，将以下配置添加到 Claude Desktop / Cursor / Windsurf 等 MCP 客户端配置文件中：
 
+- **默认使用内置 JMeter 5.6.3（免安装、零配置）**：`JMETER_MCP_ENGINE=embedded`（可省略）
+- **切换使用本机已安装的 JMeter（加载你本机 `lib/ext` 第三方插件，如 Dubbo/gRPC/自定义线程组）**：设置 `JMETER_MCP_ENGINE=external`（或 `JMETER_MCP_USE_LOCAL_JMETER=true`）并指定 `JMETER_HOME` 或 `JMETER_BIN`（若 `jmeter` 已在系统 `PATH` 中也可自动发现）。
+
 ```json
 {
   "mcpServers": {
@@ -106,6 +109,8 @@ Windows 下可使用 `.\gradlew.bat test installDist`。
       "env": {
         "JMETER_MCP_WORKSPACE": "E:/my-perf-tests",
         "JMETER_MCP_EXECUTION_MODE": "local",
+        "JMETER_MCP_ENGINE": "embedded",
+        "JMETER_HOME": "D:/apache-jmeter-5.6.3",
         "JMETER_MCP_ALLOWED_HOSTS": "localhost,127.0.0.1,*.staging.internal",
         "JMETER_MCP_MAX_THREADS": "200",
         "JMETER_MCP_MAX_DURATION_SEC": "600",
@@ -117,7 +122,9 @@ Windows 下可使用 `.\gradlew.bat test installDist`。
 }
 ```
 
-> Linux / macOS 将 `command` 替换为 `.../bin/jmeter-mcp-server` 即可。
+> - 当 `JMETER_MCP_ENGINE=embedded` 时，即使配置了 `JMETER_HOME` 也不会干扰内置 5.6.3 引擎；仅当你将 `JMETER_MCP_ENGINE` 设为 `external`（或在调用 `start_test_run` 时临时传 `engineMode: "external"`）时，才会调用你本机安装的 `JMETER_BIN` / `JMETER_HOME/bin/jmeter[.bat]`。
+> - 对于包含第三方插件的 `.jmx` 文件，`inspect_jmx` 与 `external` 模式下的安全校验均内置了 XML 兜底解析，不会因为内置引擎缺少第三方插件类而报错。
+> - Linux / macOS 将 `command` 替换为 `.../bin/jmeter-mcp-server` 即可。
 
 ### 3. 方式二：客户端免装 JDK，直接用 Docker 跑本地 MCP
 
@@ -183,6 +190,11 @@ docker compose up -d
 | --- | --- | --- |
 | `JMETER_MCP_MODE` | `mcp` | 启动模式：`mcp`（本地 stdio MCP）或 `worker-server`（远程 HTTP 压测节点），也可用 `--mode=...` 传参 |
 | `JMETER_MCP_EXECUTION_MODE` | `local` | `start_test_run` 默认发流位置：`local`（本机）或 `remote`（远程节点） |
+| `JMETER_MCP_ENGINE` | `embedded` | 默认压测引擎：`embedded`（内置 JMeter 5.6.3，免安装）或 `external`（使用本机已安装 JMeter CLI，支持第三方插件） |
+| `JMETER_MCP_USE_LOCAL_JMETER` | `false` | 布尔快捷开关：设为 `true` 等价于 `JMETER_MCP_ENGINE=external` |
+| `JMETER_BIN` | *(自动查找)* | `external` 模式下指定本机 `jmeter.bat` / `jmeter` 完整路径（优先级高于 `JMETER_HOME`） |
+| `JMETER_HOME` | *(自动查找)* | `external` 模式下指定本机 JMeter 安装根目录（自动查找 `bin/jmeter[.bat]`；`embedded` 模式下不受此变量影响） |
+| `JMETER_MCP_JMETER_HOME` | *(自动解压)* | 可选：仅用于覆盖 `embedded` 内置引擎的配置目录 |
 | `JMETER_MCP_REMOTE_WORKER_URL` | *(空)* | 远程 `worker-server` 地址（使用 `remote` 模式时必填） |
 | `JMETER_MCP_REMOTE_WORKER_TOKEN` | *(空)* | 调用远程 `worker-server` 时携带的 Bearer Token |
 | `JMETER_MCP_API_KEY` | *(空)* | `worker-server` 服务端鉴权密钥（监听非回环地址时强制要求设置） |
@@ -198,7 +210,6 @@ docker compose up -d
 | `JMETER_MCP_MAX_DURATION_SEC` | `600` | 单次定时压测允许的最大持续时长（秒） |
 | `JMETER_MCP_MAX_CONCURRENT_RUNS` | `3` | 同时运行的异步压测子进程数量上限 |
 | `JMETER_MCP_ALLOW_SCRIPTING` | `false` | 是否允许执行 JSR223 / BeanShell / OS Process 类元件 |
-| `JMETER_HOME` | *(自动解压)* | 可选：覆盖内置配置，指向本机已有 JMeter 安装目录 |
 
 ---
 

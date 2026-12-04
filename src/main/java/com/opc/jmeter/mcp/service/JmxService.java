@@ -15,6 +15,15 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
+import javax.xml.XMLConstants;
+import javax.xml.parsers.DocumentBuilder;
+import javax.xml.parsers.DocumentBuilderFactory;
+
+import org.w3c.dom.Document;
+import org.w3c.dom.Element;
+import org.w3c.dom.Node;
+import org.w3c.dom.NodeList;
+
 import org.apache.jmeter.assertions.AssertionResult;
 import org.apache.jmeter.assertions.DurationAssertion;
 import org.apache.jmeter.assertions.ResponseAssertion;
@@ -94,22 +103,33 @@ public final class JmxService {
         if (!Files.isRegularFile(file)) {
             throw new IllegalArgumentException("JMX file not found: " + file);
         }
-        HashTree tree = SaveService.loadTree(file.toFile());
         List<String> safetyWarnings = new ArrayList<>();
-        List<Map<String, Object>> nodes = serializeTree(tree, "", safetyWarnings);
-
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("path", file.toString());
         result.put("sizeBytes", Files.size(file));
-        result.put("elements", nodes);
-        result.put("safetyWarnings", safetyWarnings);
 
-        if (includeDsl) {
-            DslPrinterTraverser dslPrinter = new DslPrinterTraverser(DslPrinterTraverser.DetailLevel.NON_DEFAULT);
-            tree.traverse(dslPrinter);
-            result.put("dsl", dslPrinter.toString());
+        try {
+            HashTree tree = SaveService.loadTree(file.toFile());
+            List<Map<String, Object>> nodes = serializeTree(tree, "", safetyWarnings);
+            result.put("parser", "native_jmeter");
+            result.put("elements", nodes);
+            result.put("safetyWarnings", safetyWarnings);
+
+            if (includeDsl) {
+                DslPrinterTraverser dslPrinter = new DslPrinterTraverser(DslPrinterTraverser.DetailLevel.NON_DEFAULT);
+                tree.traverse(dslPrinter);
+                result.put("dsl", dslPrinter.toString());
+            }
+            return result;
+        } catch (Exception nativeErr) {
+            // Fall back to safe XML inspection for JMX files containing third-party plugin classes
+            List<Map<String, Object>> nodes = inspectJmxXmlFallback(file, safetyWarnings);
+            result.put("parser", "xml_fallback_third_party_plugins");
+            result.put("nativeParseWarning", nativeErr.getClass().getSimpleName() + ": " + nativeErr.getMessage());
+            result.put("elements", nodes);
+            result.put("safetyWarnings", safetyWarnings);
+            return result;
         }
-        return result;
     }
 
     public Map<String, Object> createHttpPlan(
@@ -442,9 +462,29 @@ public final class JmxService {
      * duration limits, scripting policy).
      */
     public void validateJmxFileSafety(Path jmxFile, boolean enforceLoadLimits) throws IOException {
+        validateJmxFileSafety(jmxFile, enforceLoadLimits, false);
+    }
+
+    /**
+     * Validates JMX safety rules, optionally falling back to safe XML inspection when running
+     * with an external JMeter binary that has third-party plugins not present on the embedded classpath.
+     */
+    public void validateJmxFileSafety(
+            Path jmxFile,
+            boolean enforceLoadLimits,
+            boolean allowThirdPartyPluginXmlFallback) throws IOException {
         ensureJMeter();
-        HashTree tree = SaveService.loadTree(jmxFile.toFile());
-        validateTreeSafety(tree, enforceLoadLimits);
+        try {
+            HashTree tree = SaveService.loadTree(jmxFile.toFile());
+            validateTreeSafety(tree, enforceLoadLimits);
+        } catch (SecurityException se) {
+            throw se;
+        } catch (Exception e) {
+            if (!allowThirdPartyPluginXmlFallback) {
+                throw e instanceof IOException io ? io : new IOException("Failed to load JMX: " + e.getMessage(), e);
+            }
+            validateJmxXmlFallbackSafety(jmxFile, enforceLoadLimits);
+        }
     }
 
     private void validateTreeSafety(HashTree tree, boolean enforceLoadLimits) {
@@ -907,7 +947,169 @@ public final class JmxService {
     }
 
     private void ensureJMeter() {
-        JMeterBootstrap.ensureInitialized(safetyConfig.getExternalJmeterHome());
+        JMeterBootstrap.ensureInitialized(safetyConfig.getEmbeddedJmeterHome());
+    }
+
+    private Document parseJmxXmlSafe(Path jmxFile) throws IOException {
+        try {
+            DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+            dbf.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);
+            dbf.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+            dbf.setFeature("http://xml.org/sax/features/external-general-entities", false);
+            dbf.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+            dbf.setExpandEntityReferences(false);
+            DocumentBuilder builder = dbf.newDocumentBuilder();
+            return builder.parse(jmxFile.toFile());
+        } catch (Exception e) {
+            throw new IOException("Failed to parse JMX XML: " + e.getMessage(), e);
+        }
+    }
+
+    private List<Map<String, Object>> inspectJmxXmlFallback(Path jmxFile, List<String> warnings) throws IOException {
+        Document doc = parseJmxXmlSafe(jmxFile);
+        Element root = doc.getDocumentElement();
+        List<Element> childElements = directChildElements(root);
+        for (Element el : childElements) {
+            if ("hashTree".equals(el.getTagName())) {
+                return serializeXmlHashTree(el, "", warnings);
+            }
+        }
+        return List.of();
+    }
+
+    private List<Map<String, Object>> serializeXmlHashTree(Element hashTree, String prefix, List<String> warnings) {
+        List<Map<String, Object>> result = new ArrayList<>();
+        List<Element> children = directChildElements(hashTree);
+        int idx = 0;
+        for (int i = 0; i < children.size(); i++) {
+            Element el = children.get(i);
+            if ("hashTree".equals(el.getTagName())) {
+                continue;
+            }
+            String nodeId = prefix.isEmpty() ? String.valueOf(idx) : prefix + "." + idx;
+            idx++;
+            String testClass = el.getAttribute("testclass");
+            String tag = el.getTagName();
+            String type = !testClass.isBlank() ? testClass : tag;
+            String testName = el.getAttribute("testname");
+            boolean enabled = !"false".equalsIgnoreCase(el.getAttribute("enabled"));
+
+            if (isDangerousXmlElement(tag, testClass)) {
+                warnings.add("Scripting/OS element detected at [" + nodeId + "] " + testName + " (" + type + ")");
+            }
+
+            Map<String, Object> node = new LinkedHashMap<>();
+            node.put("id", nodeId);
+            node.put("name", testName);
+            node.put("type", type);
+            node.put("tagName", tag);
+            node.put("enabled", enabled);
+
+            Map<String, String> props = readDirectXmlProps(el);
+            if (!props.isEmpty()) {
+                node.put("summary", props);
+            }
+
+            if (i + 1 < children.size() && "hashTree".equals(children.get(i + 1).getTagName())) {
+                List<Map<String, Object>> sub = serializeXmlHashTree(children.get(i + 1), nodeId, warnings);
+                if (!sub.isEmpty()) {
+                    node.put("children", sub);
+                }
+                i++;
+            }
+            result.add(node);
+        }
+        return result;
+    }
+
+    private void validateJmxXmlFallbackSafety(Path jmxFile, boolean enforceLoadLimits) throws IOException {
+        Document doc = parseJmxXmlSafe(jmxFile);
+        NodeList all = doc.getElementsByTagName("*");
+        for (int i = 0; i < all.getLength(); i++) {
+            if (!(all.item(i) instanceof Element el)) {
+                continue;
+            }
+            if ("false".equalsIgnoreCase(el.getAttribute("enabled"))) {
+                continue;
+            }
+            String tag = el.getTagName();
+            String testClass = el.getAttribute("testclass");
+            if (isDangerousXmlElement(tag, testClass)) {
+                if (!safetyConfig.isAllowScripting()) {
+                    throw new SecurityException(
+                            "Scripting/OS element '" + (!testClass.isBlank() ? testClass : tag)
+                                    + "' is blocked by default for safety. Set JMETER_MCP_ALLOW_SCRIPTING=true to allow.");
+                }
+            }
+            Map<String, String> props = readDirectXmlProps(el);
+            String domain = props.get("HTTPSampler.domain");
+            if (domain != null && !domain.isBlank()) {
+                safetyConfig.validateTargetHost(domain);
+            }
+            if (enforceLoadLimits && (tag.contains("ThreadGroup") || testClass.contains("ThreadGroup"))) {
+                Integer threads = tryParseInt(props.get("ThreadGroup.num_threads"));
+                Integer duration = "true".equalsIgnoreCase(props.get("ThreadGroup.scheduler"))
+                        ? tryParseInt(props.get("ThreadGroup.duration"))
+                        : 0;
+                if (threads != null || (duration != null && duration > 0)) {
+                    safetyConfig.validateLoadLimits(
+                            threads != null ? Math.max(1, threads) : 1,
+                            duration != null ? Math.max(0, duration) : 0);
+                }
+            }
+        }
+    }
+
+    private static boolean isDangerousXmlElement(String tag, String testClass) {
+        if (SafetyConfig.DANGEROUS_ELEMENT_CLASSES.contains(testClass)
+                || SafetyConfig.DANGEROUS_ELEMENT_CLASSES.contains(tag)) {
+            return true;
+        }
+        for (String cls : SafetyConfig.DANGEROUS_ELEMENT_CLASSES) {
+            String simple = cls.substring(cls.lastIndexOf('.') + 1);
+            if (simple.equals(tag) || simple.equals(testClass)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static List<Element> directChildElements(Element parent) {
+        List<Element> list = new ArrayList<>();
+        NodeList nl = parent.getChildNodes();
+        for (int i = 0; i < nl.getLength(); i++) {
+            Node n = nl.item(i);
+            if (n instanceof Element e) {
+                list.add(e);
+            }
+        }
+        return list;
+    }
+
+    private static Map<String, String> readDirectXmlProps(Element el) {
+        Map<String, String> props = new LinkedHashMap<>();
+        for (Element child : directChildElements(el)) {
+            String t = child.getTagName();
+            if ("stringProp".equals(t) || "intProp".equals(t) || "longProp".equals(t) || "boolProp".equals(t)) {
+                String name = child.getAttribute("name");
+                String val = child.getTextContent();
+                if (name != null && !name.isBlank() && val != null && !val.isBlank()) {
+                    props.put(name, truncate(val.trim(), 200));
+                }
+            }
+        }
+        return props;
+    }
+
+    private static Integer tryParseInt(String s) {
+        if (s == null || s.isBlank()) {
+            return null;
+        }
+        try {
+            return Integer.parseInt(s.trim());
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 
     private static String truncate(String s, int maxLen) {

@@ -375,4 +375,144 @@ class JMeterMcpEndToEndTest {
             workerServer.stop();
         }
     }
+
+    @Test
+    void externalLocalJmeterModeAndThirdPartyPluginXmlFallback(@TempDir Path tempDir) throws Exception {
+        boolean isWin = System.getProperty("os.name", "").toLowerCase().contains("win");
+        Path fakeHome = tempDir.resolve("local-jmeter");
+        Path fakeBinDir = fakeHome.resolve("bin");
+        Files.createDirectories(fakeBinDir);
+        Path fakeBin = fakeBinDir.resolve(isWin ? "jmeter.bat" : "jmeter");
+
+        if (isWin) {
+            // Minimal mock jmeter.bat that finds "-l <jtl>" and writes 2 sample CSV rows
+            Files.writeString(fakeBin, """
+                    @echo off
+                    setlocal enabledelayedexpansion
+                    set JTL=
+                    :loop
+                    if "%~1"=="" goto done
+                    if "%~1"=="-l" (
+                      set JTL=%~2
+                      shift
+                    )
+                    shift
+                    goto loop
+                    :done
+                    > "%JTL%" echo timeStamp,elapsed,label,responseCode,responseMessage,threadName,dataType,success,failureMessage,bytes,sentBytes,grpThreads,allThreads,URL,Latency,IdleTime,Connect
+                    >> "%JTL%" echo 1700000000000,25,gRPC Call,200,OK,tg1,text,true,,120,40,1,1,grpc://127.0.0.1/svc,20,0,2
+                    >> "%JTL%" echo 1700000000100,35,gRPC Call,200,OK,tg1,text,true,,120,40,1,1,grpc://127.0.0.1/svc,30,0,3
+                    exit /b 0
+                    """);
+        } else {
+            Files.writeString(fakeBin, """
+                    #!/usr/bin/env sh
+                    JTL=""
+                    while [ $# -gt 0 ]; do
+                      if [ "$1" = "-l" ]; then
+                        JTL="$2"
+                        shift 2
+                      else
+                        shift
+                      fi
+                    done
+                    cat << 'EOF' > "$JTL"
+                    timeStamp,elapsed,label,responseCode,responseMessage,threadName,dataType,success,failureMessage,bytes,sentBytes,grpThreads,allThreads,URL,Latency,IdleTime,Connect
+                    1700000000000,25,gRPC Call,200,OK,tg1,text,true,,120,40,1,1,grpc://127.0.0.1/svc,20,0,2
+                    1700000000100,35,gRPC Call,200,OK,tg1,text,true,,120,40,1,1,grpc://127.0.0.1/svc,30,0,3
+                    EOF
+                    exit 0
+                    """);
+            fakeBin.toFile().setExecutable(true);
+        }
+
+        SafetyConfig cfg = new SafetyConfig(
+                tempDir, tempDir.resolve("runs"), false,
+                List.of("127.0.0.1", "localhost"), List.of(),
+                50, 120, false,
+                fakeHome.toString(), null,
+                "local", null, null, null, 3,
+                "external", null);
+
+        JmxService jmx = new JmxService(cfg);
+        ExecutionManager exec = new ExecutionManager(cfg, jmx);
+        JtlAnalyzer analyzer = new JtlAnalyzer(cfg);
+
+        // 1. Execution config reports external JMeter available
+        Map<String, Object> execCfg = exec.getExecutionConfig();
+        assertEquals("external", execCfg.get("engineMode"));
+        assertEquals(true, execCfg.get("externalJmeterAvailable"));
+        assertEquals(fakeBin.toAbsolutePath().normalize().toString(), execCfg.get("externalJmeterBin"));
+
+        // 2. Write a JMX containing a third-party plugin class not in embedded JMeter
+        Path pluginJmx = tempDir.resolve("plans/plugin-grpc.jmx");
+        Files.createDirectories(pluginJmx.getParent());
+        Files.writeString(pluginJmx, """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <jmeterTestPlan version="1.2" properties="5.0" jmeter="5.6.3">
+                  <hashTree>
+                    <TestPlan guiclass="TestPlanGui" testclass="TestPlan" testname="Plugin Plan" enabled="true"/>
+                    <hashTree>
+                      <ThreadGroup guiclass="ThreadGroupGui" testclass="ThreadGroup" testname="TG" enabled="true">
+                        <stringProp name="ThreadGroup.num_threads">2</stringProp>
+                      </ThreadGroup>
+                      <hashTree>
+                        <com.example.plugins.CustomGrpcSampler testclass="com.example.plugins.CustomGrpcSampler" testname="gRPC Call" enabled="true">
+                          <stringProp name="HTTPSampler.domain">127.0.0.1</stringProp>
+                        </com.example.plugins.CustomGrpcSampler>
+                        <hashTree/>
+                      </hashTree>
+                    </hashTree>
+                  </hashTree>
+                </jmeterTestPlan>
+                """);
+
+        // 3. inspectJmx falls back cleanly to XML tree inspection
+        Map<String, Object> inspected = jmx.inspectJmx("plans/plugin-grpc.jmx", false);
+        assertEquals("xml_fallback_third_party_plugins", inspected.get("parser"));
+        assertTrue(inspected.toString().contains("CustomGrpcSampler"));
+
+        // 4. Safety check still blocks dangerous scripting elements in third-party plugin JMX
+        Path dangerousPluginJmx = tempDir.resolve("plans/dangerous-plugin.jmx");
+        Files.writeString(dangerousPluginJmx, """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <jmeterTestPlan version="1.2" properties="5.0" jmeter="5.6.3">
+                  <hashTree>
+                    <TestPlan testclass="TestPlan" testname="Bad" enabled="true"/>
+                    <hashTree>
+                      <com.example.plugins.CustomGrpcSampler testclass="com.example.plugins.CustomGrpcSampler" testname="gRPC" enabled="true"/>
+                      <hashTree/>
+                      <JSR223Sampler testclass="JSR223Sampler" testname="Shell" enabled="true"/>
+                      <hashTree/>
+                    </hashTree>
+                  </hashTree>
+                </jmeterTestPlan>
+                """);
+        assertThrows(SecurityException.class, () -> jmx.validateJmxFileSafety(dangerousPluginJmx, true, true));
+
+        // 5. Run with external local JMeter CLI & verify live/final JTL stats + JtlAnalyzer
+        Map<String, Object> started = exec.startTestRun("plans/plugin-grpc.jmx", "grpc-ext", null, 256, "local", "external");
+        assertEquals("external", started.get("engineMode"));
+        String runId = started.get("runId").toString();
+
+        Map<String, Object> status = null;
+        long deadline = System.currentTimeMillis() + 15_000;
+        while (System.currentTimeMillis() < deadline) {
+            status = exec.getTestStatus(runId);
+            if ("COMPLETED".equals(status.get("state")) || "FAILED".equals(status.get("state"))) {
+                break;
+            }
+            Thread.sleep(200);
+        }
+        assertNotNull(status);
+        assertEquals("COMPLETED", status.get("state"), "External status: " + status);
+        assertEquals("external", status.get("engineMode"));
+        assertEquals(2L, ((Number) status.get("totalSamples")).longValue());
+
+        Map<String, Object> analysis = analyzer.analyzeJtl(status.get("jtlPath").toString(), 1000.0, 1.0);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> overall = (Map<String, Object>) analysis.get("overall");
+        assertEquals(2, ((Number) overall.get("totalSamples")).intValue());
+        assertEquals(30.0, ((Number) overall.get("avgMs")).doubleValue());
+    }
 }

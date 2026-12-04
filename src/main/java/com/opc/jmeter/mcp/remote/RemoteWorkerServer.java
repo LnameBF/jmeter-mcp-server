@@ -203,7 +203,7 @@ public final class RemoteWorkerServer {
 
         try {
             Map<String, Object> started = executionManager.startTestRun(
-                    uploadedJmx.toString(), runName, jProps, maxHeapMb, "local");
+                    uploadedJmx.toString(), runName, jProps, maxHeapMb, "local", safetyConfig.getEngineMode());
             sendJson(ex, 201, started);
         } catch (RuntimeException | IOException e) {
             Files.deleteIfExists(uploadedJmx);

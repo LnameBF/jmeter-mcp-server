@@ -1,15 +1,21 @@
 package com.opc.jmeter.mcp.service;
 
+import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.OutputStreamWriter;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -28,9 +34,12 @@ import com.opc.jmeter.mcp.runtime.JMeterBootstrap;
 import com.opc.jmeter.mcp.worker.JMeterWorkerMain;
 
 /**
- * Manages asynchronous JMeter load test executions either in isolated local child JVM
- * processes ({@code executionTarget="local"}) or dispatched to a remote
- * {@link com.opc.jmeter.mcp.remote.RemoteWorkerServer} ({@code executionTarget="remote"}).
+ * Manages asynchronous JMeter load test executions:
+ * <ul>
+ *   <li>{@code executionTarget="local"} + {@code engineMode="embedded"}: isolated local child JVM using bundled JMeter 5.6.3</li>
+ *   <li>{@code executionTarget="local"} + {@code engineMode="external"}: user's local installed JMeter CLI (supports custom plugins in {@code lib/ext})</li>
+ *   <li>{@code executionTarget="remote"}: dispatched to a remote {@link com.opc.jmeter.mcp.remote.RemoteWorkerServer} with automatic JTL sync</li>
+ * </ul>
  */
 public final class ExecutionManager {
 
@@ -38,6 +47,7 @@ public final class ExecutionManager {
     private static final DateTimeFormatter RUN_TS = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")
             .withZone(ZoneOffset.UTC);
     private static final String REMOTE_META_FILE = "remote-meta.json";
+    private static final String EXTERNAL_META_FILE = "external-meta.json";
 
     private final SafetyConfig safetyConfig;
     private final JmxService jmxService;
@@ -52,12 +62,14 @@ public final class ExecutionManager {
 
     private record ActiveRun(
             String runId,
+            String engineMode,
             Process process,
             Path runDir,
             Path jmxPath,
             Path jtlPath,
             Path statusPath,
             Path logPath,
+            int udpShutdownPort,
             Instant startedAt) {
     }
 
@@ -66,7 +78,7 @@ public final class ExecutionManager {
             String runName,
             Map<String, String> jmeterProperties,
             Integer maxHeapMb) throws IOException {
-        return startTestRun(jmxPath, runName, jmeterProperties, maxHeapMb, null);
+        return startTestRun(jmxPath, runName, jmeterProperties, maxHeapMb, null, null);
     }
 
     public Map<String, Object> startTestRun(
@@ -75,39 +87,45 @@ public final class ExecutionManager {
             Map<String, String> jmeterProperties,
             Integer maxHeapMb,
             String executionTarget) throws IOException {
+        return startTestRun(jmxPath, runName, jmeterProperties, maxHeapMb, executionTarget, null);
+    }
+
+    public Map<String, Object> startTestRun(
+            String jmxPath,
+            String runName,
+            Map<String, String> jmeterProperties,
+            Integer maxHeapMb,
+            String executionTarget,
+            String engineMode) throws IOException {
         Path jmxFile = safetyConfig.resolvePath(jmxPath);
         if (!Files.isRegularFile(jmxFile)) {
             throw new IllegalArgumentException("JMX file not found: " + jmxFile);
         }
 
-        // Enforce safety rules (hosts, max threads, max duration, scripting policy) BEFORE launching
-        jmxService.validateJmxFileSafety(jmxFile, true);
-
         String target = resolveExecutionTarget(executionTarget);
+        String engine = resolveEngineMode(engineMode);
+
+        // Enforce safety rules BEFORE launching; allow XML safety fallback for third-party plugins in external mode
+        jmxService.validateJmxFileSafety(jmxFile, true, "external".equals(engine));
+
         if ("remote".equals(target)) {
             return startRemoteTestRun(jmxFile, runName, jmeterProperties, maxHeapMb);
         }
-        return startLocalTestRun(jmxFile, runName, jmeterProperties, maxHeapMb);
+        if ("external".equals(engine)) {
+            return startLocalExternalCliTestRun(jmxFile, runName, jmeterProperties, maxHeapMb);
+        }
+        return startLocalEmbeddedTestRun(jmxFile, runName, jmeterProperties, maxHeapMb);
     }
 
-    private Map<String, Object> startLocalTestRun(
+    private Map<String, Object> startLocalEmbeddedTestRun(
             Path jmxFile,
             String runName,
             Map<String, String> jmeterProperties,
             Integer maxHeapMb) throws IOException {
-        long aliveCount = activeRuns.values().stream().filter(r -> r.process().isAlive()).count();
-        if (aliveCount >= safetyConfig.getMaxConcurrentRuns()) {
-            throw new IllegalStateException(
-                    "Max concurrent runs (" + safetyConfig.getMaxConcurrentRuns()
-                            + ") reached. Stop or wait for an existing run before starting another.");
-        }
+        enforceConcurrencyLimit();
 
         Path runsRoot = safetyConfig.ensureRunsDir();
-        String safePrefix = sanitizeName(runName != null && !runName.isBlank()
-                ? runName
-                : stripExt(jmxFile.getFileName().toString()));
-        String runId = safePrefix + "-" + RUN_TS.format(Instant.now()) + "-" + UUID.randomUUID().toString().substring(0, 6);
-
+        String runId = allocateRunId(runName, jmxFile);
         Path runDir = runsRoot.resolve(runId);
         Files.createDirectories(runDir);
 
@@ -137,9 +155,9 @@ public final class ExecutionManager {
         if (resolvedHome != null) {
             cmd.add("--jmeter-home");
             cmd.add(resolvedHome.toString());
-        } else if (safetyConfig.getExternalJmeterHome() != null) {
+        } else if (safetyConfig.getEmbeddedJmeterHome() != null) {
             cmd.add("--jmeter-home");
-            cmd.add(safetyConfig.getExternalJmeterHome());
+            cmd.add(safetyConfig.getEmbeddedJmeterHome());
         }
 
         if (jmeterProperties != null) {
@@ -156,18 +174,117 @@ public final class ExecutionManager {
 
         Instant startedAt = Instant.now();
         Process proc = pb.start();
-        ActiveRun active = new ActiveRun(runId, proc, runDir, jmxFile, jtlFile, statusFile, logFile, startedAt);
+        ActiveRun active = new ActiveRun(runId, "embedded", proc, runDir, jmxFile, jtlFile, statusFile, logFile, -1, startedAt);
         activeRuns.put(runId, active);
 
         Map<String, Object> res = new LinkedHashMap<>();
         res.put("runId", runId);
         res.put("executionTarget", "local");
+        res.put("engineMode", "embedded");
         res.put("state", "STARTING");
         res.put("pid", proc.pid());
         res.put("jmxPath", jmxFile.toString());
         res.put("jtlPath", jtlFile.toString());
         res.put("statusPath", statusFile.toString());
         res.put("logPath", logFile.toString());
+        res.put("startedAt", startedAt.toString());
+        return res;
+    }
+
+    private Map<String, Object> startLocalExternalCliTestRun(
+            Path jmxFile,
+            String runName,
+            Map<String, String> jmeterProperties,
+            Integer maxHeapMb) throws IOException {
+        enforceConcurrencyLimit();
+
+        Path jmeterBin = safetyConfig.resolveExternalJmeterBin();
+        if (jmeterBin == null) {
+            throw new IllegalStateException(
+                    "External JMeter executable not found. Configure JMETER_BIN or JMETER_HOME (or add jmeter to PATH), "
+                            + "or switch engineMode to 'embedded'.");
+        }
+
+        Path runsRoot = safetyConfig.ensureRunsDir();
+        String runId = allocateRunId(runName, jmxFile);
+        Path runDir = runsRoot.resolve(runId);
+        Files.createDirectories(runDir);
+
+        Path jtlFile = runDir.resolve("results.jtl");
+        Path jmeterLogFile = runDir.resolve("jmeter.log");
+        Path consoleLogFile = runDir.resolve("worker.log");
+        int udpPort = findFreeUdpPort();
+
+        List<String> cmd = new ArrayList<>();
+        String binStr = jmeterBin.toString();
+        String lower = binStr.toLowerCase(Locale.ROOT);
+        boolean isWinBatch = lower.endsWith(".bat") || lower.endsWith(".cmd");
+        if (isWinBatch) {
+            cmd.add("cmd.exe");
+            cmd.add("/c");
+        }
+        cmd.add(binStr);
+        cmd.add("-n");
+        cmd.add("-t");
+        cmd.add(jmxFile.toString());
+        cmd.add("-l");
+        cmd.add(jtlFile.toString());
+        cmd.add("-j");
+        cmd.add(jmeterLogFile.toString());
+        cmd.add("-Jjmeterengine.nongui.port=" + udpPort);
+        cmd.add("-Jjmeter.save.saveservice.output_format=csv");
+        cmd.add("-Jjmeter.save.saveservice.print_field_names=true");
+        cmd.add("-Jsummariser.out=false");
+
+        if (jmeterProperties != null) {
+            for (Map.Entry<String, String> entry : jmeterProperties.entrySet()) {
+                cmd.add("-J" + entry.getKey() + "=" + entry.getValue());
+            }
+        }
+
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        pb.directory(safetyConfig.getWorkspaceRoot().toFile());
+        pb.redirectErrorStream(true);
+        pb.redirectOutput(ProcessBuilder.Redirect.to(consoleLogFile.toFile()));
+
+        Map<String, String> env = pb.environment();
+        if (safetyConfig.getExternalJmeterHome() != null) {
+            env.put("JMETER_HOME", safetyConfig.getExternalJmeterHome());
+        }
+        if (maxHeapMb != null && maxHeapMb >= 128) {
+            int boundedHeap = Math.min(maxHeapMb, 4096);
+            env.put("HEAP", "-Xms128m -Xmx" + boundedHeap + "m");
+        }
+
+        Instant startedAt = Instant.now();
+        Process proc = pb.start();
+        ActiveRun active = new ActiveRun(runId, "external", proc, runDir, jmxFile, jtlFile, null, consoleLogFile, udpPort, startedAt);
+        activeRuns.put(runId, active);
+
+        Map<String, Object> meta = new LinkedHashMap<>();
+        meta.put("executionTarget", "local");
+        meta.put("engineMode", "external");
+        meta.put("jmeterBin", binStr);
+        meta.put("udpShutdownPort", udpPort);
+        meta.put("pid", proc.pid());
+        meta.put("jmxPath", jmxFile.toString());
+        meta.put("jtlPath", jtlFile.toString());
+        meta.put("jmeterLogPath", jmeterLogFile.toString());
+        meta.put("logPath", consoleLogFile.toString());
+        meta.put("startedAt", startedAt.toString());
+        meta.put("stopRequested", false);
+        MAPPER.writeValue(runDir.resolve(EXTERNAL_META_FILE).toFile(), meta);
+
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("runId", runId);
+        res.put("executionTarget", "local");
+        res.put("engineMode", "external");
+        res.put("jmeterBin", binStr);
+        res.put("state", "RUNNING");
+        res.put("pid", proc.pid());
+        res.put("jmxPath", jmxFile.toString());
+        res.put("jtlPath", jtlFile.toString());
+        res.put("logPath", consoleLogFile.toString());
         res.put("startedAt", startedAt.toString());
         return res;
     }
@@ -218,6 +335,11 @@ public final class ExecutionManager {
             return getRemoteRunStatus(runId, runDir, remoteMetaFile);
         }
 
+        Path externalMetaFile = runDir.resolve(EXTERNAL_META_FILE);
+        if (Files.isRegularFile(externalMetaFile)) {
+            return getExternalCliRunStatus(runId, runDir, externalMetaFile, active);
+        }
+
         Path statusFile = runDir.resolve("status.json");
         Path logFile = runDir.resolve("worker.log");
         Path jtlFile = runDir.resolve("results.jtl");
@@ -225,6 +347,7 @@ public final class ExecutionManager {
         Map<String, Object> status = new LinkedHashMap<>();
         status.put("runId", runId);
         status.put("executionTarget", "local");
+        status.put("engineMode", "embedded");
 
         if (Files.isRegularFile(statusFile)) {
             Map<String, Object> fileStatus = MAPPER.readValue(statusFile.toFile(), new TypeReference<>() {
@@ -256,6 +379,61 @@ public final class ExecutionManager {
         status.put("logPath", logFile.toString());
 
         if ("FAILED".equals(status.get("state")) && Files.isRegularFile(logFile)) {
+            status.put("logTail", readTail(logFile, 40));
+        }
+        return status;
+    }
+
+    private Map<String, Object> getExternalCliRunStatus(
+            String runId,
+            Path runDir,
+            Path externalMetaFile,
+            ActiveRun active) throws IOException {
+        Map<String, Object> meta = MAPPER.readValue(externalMetaFile.toFile(), new TypeReference<>() {
+        });
+        Path jtlFile = runDir.resolve("results.jtl");
+        Path logFile = runDir.resolve("worker.log");
+        boolean stopRequested = Boolean.TRUE.equals(meta.get("stopRequested"));
+
+        Map<String, Object> status = new LinkedHashMap<>();
+        status.put("runId", runId);
+        status.put("executionTarget", "local");
+        status.put("engineMode", "external");
+        status.put("jmeterBin", meta.get("jmeterBin"));
+        status.put("jmxPath", meta.get("jmxPath"));
+        status.put("jtlPath", jtlFile.toString());
+        status.put("startedAt", meta.get("startedAt"));
+
+        String state;
+        boolean alive = active != null && active.process().isAlive();
+        status.put("processAlive", alive);
+        if (alive) {
+            state = "RUNNING";
+        } else if (active != null) {
+            int exitCode = active.process().exitValue();
+            status.put("exitCode", exitCode);
+            if (stopRequested) {
+                state = "STOPPED";
+            } else {
+                state = exitCode == 0 ? "COMPLETED" : "FAILED";
+            }
+        } else {
+            state = stopRequested ? "STOPPED" : (Files.isRegularFile(jtlFile) ? "COMPLETED" : "UNKNOWN");
+        }
+        status.put("state", state);
+
+        Instant startedAt = meta.get("startedAt") != null ? Instant.parse(meta.get("startedAt").toString()) : Instant.now();
+        double elapsedSec = Math.max(0.1, Duration.between(startedAt, Instant.now()).toMillis() / 1000.0);
+        status.put("elapsedSeconds", Math.round(elapsedSec * 10.0) / 10.0);
+
+        boolean jtlExists = Files.isRegularFile(jtlFile);
+        status.put("jtlExists", jtlExists);
+        if (jtlExists) {
+            status.put("jtlSizeBytes", Files.size(jtlFile));
+            status.putAll(summarizeJtlQuick(jtlFile, elapsedSec));
+        }
+        status.put("logPath", logFile.toString());
+        if ("FAILED".equals(state) && Files.isRegularFile(logFile)) {
             status.put("logTail", readTail(logFile, 40));
         }
         return status;
@@ -320,6 +498,7 @@ public final class ExecutionManager {
         Map<String, Object> res = new LinkedHashMap<>();
         res.put("runsDir", runsRoot.toString());
         res.put("defaultExecutionMode", safetyConfig.getDefaultExecutionMode());
+        res.put("engineMode", safetyConfig.getEngineMode());
         res.put("remoteWorkerConfigured", safetyConfig.getRemoteWorkerUrl() != null);
         res.put("count", runs.size());
         res.put("runs", runs);
@@ -346,21 +525,43 @@ public final class ExecutionManager {
         Process proc = active.process();
         boolean wasAlive = proc.isAlive();
         if (wasAlive) {
-            try {
-                OutputStreamWriter writer = new OutputStreamWriter(proc.getOutputStream(), StandardCharsets.UTF_8);
-                writer.write(force ? "STOP_NOW\n" : "STOP\n");
-                writer.flush();
-            } catch (IOException ignored) {
-                // Process stdin already closed
-            }
-            try {
-                boolean exited = proc.waitFor(force ? 3 : 8, TimeUnit.SECONDS);
-                if (!exited && force) {
-                    proc.destroyForcibly();
-                    proc.waitFor(3, TimeUnit.SECONDS);
+            if ("external".equals(active.engineMode())) {
+                Path externalMetaFile = runDir.resolve(EXTERNAL_META_FILE);
+                if (Files.isRegularFile(externalMetaFile)) {
+                    Map<String, Object> meta = MAPPER.readValue(externalMetaFile.toFile(), new TypeReference<>() {
+                    });
+                    meta.put("stopRequested", true);
+                    MAPPER.writeValue(externalMetaFile.toFile(), meta);
                 }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
+                if (active.udpShutdownPort() > 0) {
+                    sendJmeterUdpCommand(active.udpShutdownPort(), force ? "StopTestNow" : "Shutdown");
+                }
+                try {
+                    boolean exited = proc.waitFor(force ? 3 : 8, TimeUnit.SECONDS);
+                    if (!exited) {
+                        killProcessTree(proc, force);
+                        proc.waitFor(3, TimeUnit.SECONDS);
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            } else {
+                try {
+                    OutputStreamWriter writer = new OutputStreamWriter(proc.getOutputStream(), StandardCharsets.UTF_8);
+                    writer.write(force ? "STOP_NOW\n" : "STOP\n");
+                    writer.flush();
+                } catch (IOException ignored) {
+                    // Process stdin already closed
+                }
+                try {
+                    boolean exited = proc.waitFor(force ? 3 : 8, TimeUnit.SECONDS);
+                    if (!exited && force) {
+                        killProcessTree(proc, true);
+                        proc.waitFor(3, TimeUnit.SECONDS);
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
             }
         }
         Map<String, Object> status = getTestStatus(runId);
@@ -372,6 +573,15 @@ public final class ExecutionManager {
     public Map<String, Object> getExecutionConfig() {
         Map<String, Object> cfg = new LinkedHashMap<>();
         cfg.put("defaultExecutionMode", safetyConfig.getDefaultExecutionMode());
+        cfg.put("engineMode", safetyConfig.getEngineMode());
+        Path resolvedExternalBin = safetyConfig.resolveExternalJmeterBin();
+        cfg.put("externalJmeterAvailable", resolvedExternalBin != null);
+        if (resolvedExternalBin != null) {
+            cfg.put("externalJmeterBin", resolvedExternalBin.toString());
+        }
+        if (safetyConfig.getExternalJmeterHome() != null) {
+            cfg.put("externalJmeterHome", safetyConfig.getExternalJmeterHome());
+        }
         cfg.put("workspaceRoot", safetyConfig.getWorkspaceRoot().toString());
         cfg.put("runsDir", safetyConfig.getRunsDir().toString());
         cfg.put("maxThreads", safetyConfig.getMaxThreads());
@@ -402,9 +612,25 @@ public final class ExecutionManager {
         for (ActiveRun run : activeRuns.values()) {
             Process p = run.process();
             if (p.isAlive()) {
-                p.destroy();
+                killProcessTree(p, false);
             }
         }
+    }
+
+    private void enforceConcurrencyLimit() {
+        long aliveCount = activeRuns.values().stream().filter(r -> r.process().isAlive()).count();
+        if (aliveCount >= safetyConfig.getMaxConcurrentRuns()) {
+            throw new IllegalStateException(
+                    "Max concurrent runs (" + safetyConfig.getMaxConcurrentRuns()
+                            + ") reached. Stop or wait for an existing run before starting another.");
+        }
+    }
+
+    private String allocateRunId(String runName, Path jmxFile) {
+        String safePrefix = sanitizeName(runName != null && !runName.isBlank()
+                ? runName
+                : stripExt(jmxFile.getFileName().toString()));
+        return safePrefix + "-" + RUN_TS.format(Instant.now()) + "-" + UUID.randomUUID().toString().substring(0, 6);
     }
 
     private String resolveExecutionTarget(String requested) {
@@ -418,12 +644,135 @@ public final class ExecutionManager {
         return target;
     }
 
+    private String resolveEngineMode(String requested) {
+        String mode = (requested == null || requested.isBlank())
+                ? safetyConfig.getEngineMode()
+                : requested.trim().toLowerCase(Locale.ROOT);
+        if (!"embedded".equals(mode) && !"external".equals(mode)) {
+            throw new IllegalArgumentException(
+                    "Invalid engineMode: '" + requested + "' (expected 'embedded' or 'external')");
+        }
+        return mode;
+    }
+
     private RemoteWorkerClient createRemoteClient(String url) {
         if (url == null || url.isBlank()) {
             throw new IllegalStateException(
                     "executionTarget='remote' requires JMETER_MCP_REMOTE_WORKER_URL to be configured.");
         }
         return new RemoteWorkerClient(url, safetyConfig.getRemoteWorkerToken());
+    }
+
+    private static int findFreeUdpPort() {
+        try (DatagramSocket ds = new DatagramSocket(0, InetAddress.getLoopbackAddress())) {
+            return ds.getLocalPort();
+        } catch (IOException e) {
+            return 4445;
+        }
+    }
+
+    private static void sendJmeterUdpCommand(int port, String command) {
+        try (DatagramSocket socket = new DatagramSocket()) {
+            byte[] buf = command.getBytes(StandardCharsets.UTF_8);
+            DatagramPacket packet = new DatagramPacket(buf, buf.length, InetAddress.getLoopbackAddress(), port);
+            socket.send(packet);
+        } catch (IOException ignored) {
+            // Best-effort UDP notification
+        }
+    }
+
+    private static void killProcessTree(Process proc, boolean force) {
+        try {
+            proc.toHandle().descendants().forEach(h -> {
+                if (force) {
+                    h.destroyForcibly();
+                } else {
+                    h.destroy();
+                }
+            });
+        } catch (Exception ignored) {
+            // best effort
+        }
+        if (force) {
+            proc.destroyForcibly();
+        } else {
+            proc.destroy();
+        }
+    }
+
+    private static Map<String, Object> summarizeJtlQuick(Path jtlFile, double fallbackElapsedSec) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        long total = 0;
+        long errors = 0;
+        long sumElapsed = 0;
+        long minMs = Long.MAX_VALUE;
+        long maxMs = 0;
+        long minTs = Long.MAX_VALUE;
+        long maxEndTs = Long.MIN_VALUE;
+
+        try (BufferedReader br = Files.newBufferedReader(jtlFile, StandardCharsets.UTF_8)) {
+            String header = br.readLine();
+            if (header == null || header.isBlank()) {
+                return out;
+            }
+            String[] cols = header.split(",");
+            Map<String, Integer> idx = new HashMap<>();
+            boolean hasHeader = false;
+            for (int i = 0; i < cols.length; i++) {
+                String c = cols[i].trim();
+                idx.put(c, i);
+                if ("timeStamp".equals(c) || "elapsed".equals(c)) {
+                    hasHeader = true;
+                }
+            }
+            if (!hasHeader) {
+                idx.put("timeStamp", 0);
+                idx.put("elapsed", 1);
+                idx.put("success", 7);
+            }
+            int tsIdx = idx.getOrDefault("timeStamp", 0);
+            int elIdx = idx.getOrDefault("elapsed", 1);
+            int okIdx = idx.getOrDefault("success", 7);
+
+            String line = hasHeader ? br.readLine() : header;
+            while (line != null) {
+                if (!line.isBlank()) {
+                    String[] parts = line.split(",", -1);
+                    if (parts.length > Math.max(elIdx, okIdx)) {
+                        try {
+                            long ts = Long.parseLong(parts[tsIdx].trim());
+                            long el = Long.parseLong(parts[elIdx].trim());
+                            boolean ok = Boolean.parseBoolean(parts[okIdx].trim());
+                            total++;
+                            sumElapsed += el;
+                            minMs = Math.min(minMs, el);
+                            maxMs = Math.max(maxMs, el);
+                            minTs = Math.min(minTs, ts);
+                            maxEndTs = Math.max(maxEndTs, ts + el);
+                            if (!ok) {
+                                errors++;
+                            }
+                        } catch (NumberFormatException ignored) {
+                            // skip partial/malformed line while JMeter is still flushing
+                        }
+                    }
+                }
+                line = br.readLine();
+            }
+        } catch (IOException ignored) {
+            return out;
+        }
+
+        double spanSec = total > 0 && maxEndTs > minTs ? (maxEndTs - minTs) / 1000.0 : fallbackElapsedSec;
+        spanSec = Math.max(0.001, spanSec);
+        out.put("totalSamples", total);
+        out.put("errorSamples", errors);
+        out.put("errorRatePercent", total > 0 ? Math.round((errors * 10000.0) / total) / 100.0 : 0.0);
+        out.put("avgResponseTimeMs", total > 0 ? Math.round(((double) sumElapsed / total) * 100.0) / 100.0 : 0.0);
+        out.put("minResponseTimeMs", total > 0 ? minMs : 0);
+        out.put("maxResponseTimeMs", total > 0 ? maxMs : 0);
+        out.put("throughputTps", Math.round((total / spanSec) * 100.0) / 100.0);
+        return out;
     }
 
     private static String resolveJavaExecutable() {

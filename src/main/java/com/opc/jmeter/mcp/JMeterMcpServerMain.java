@@ -76,14 +76,16 @@ public final class JMeterMcpServerMain {
         PrintStream mcpStdout = JMeterBootstrap.captureOriginalStdoutAndRedirect();
 
         SafetyConfig safetyConfig = SafetyConfig.fromEnv();
-        JMeterBootstrap.ensureInitialized(safetyConfig.getExternalJmeterHome());
+        JMeterBootstrap.ensureInitialized(safetyConfig.getEmbeddedJmeterHome());
 
         McpSyncServer server = startServer(System.in, mcpStdout, safetyConfig);
-        log.info("{} v{} ready on stdio (workspace={}, defaultExecutionMode={}, remoteWorker={}, maxThreads={}, maxDurationSec={}, allowScripting={})",
+        log.info("{} v{} ready on stdio (workspace={}, defaultExecutionMode={}, engineMode={}, externalJmeter={}, remoteWorker={}, maxThreads={}, maxDurationSec={}, allowScripting={})",
                 SERVER_NAME,
                 SERVER_VERSION,
                 safetyConfig.getWorkspaceRoot(),
                 safetyConfig.getDefaultExecutionMode(),
+                safetyConfig.getEngineMode(),
+                safetyConfig.resolveExternalJmeterBin() != null ? safetyConfig.resolveExternalJmeterBin() : "not-found",
                 safetyConfig.getRemoteWorkerUrl() != null ? safetyConfig.getRemoteWorkerUrl() : "none",
                 safetyConfig.getMaxThreads(),
                 safetyConfig.getMaxDurationSeconds(),
@@ -100,7 +102,7 @@ public final class JMeterMcpServerMain {
 
     private static void startRemoteWorkerServerMode(String host, int port) throws Exception {
         SafetyConfig safetyConfig = SafetyConfig.fromEnv();
-        JMeterBootstrap.ensureInitialized(safetyConfig.getExternalJmeterHome());
+        JMeterBootstrap.ensureInitialized(safetyConfig.getEmbeddedJmeterHome());
         JmxService jmxService = new JmxService(safetyConfig);
         ExecutionManager executionManager = new ExecutionManager(safetyConfig, jmxService);
         boolean allowUnauth = Boolean.parseBoolean(System.getenv("JMETER_MCP_ALLOW_UNAUTHENTICATED_WORKER"));
@@ -404,7 +406,7 @@ public final class JMeterMcpServerMain {
         // 8. start_test_run
         specs.add(tool(mapper,
                 "start_test_run",
-                "Start an asynchronous JMeter load test either locally (isolated child JVM sending traffic from this machine) or remotely (dispatched to configured RemoteWorkerServer). Returns runId immediately; poll progress via get_test_status.",
+                "Start an asynchronous JMeter load test either locally (embedded JMeter 5.6.3 or your local installed JMeter CLI with custom plugins) or remotely (configured RemoteWorkerServer). Returns runId immediately; poll progress via get_test_status.",
                 """
                 {
                   "type": "object",
@@ -412,6 +414,7 @@ public final class JMeterMcpServerMain {
                     "jmxPath": { "type": "string", "description": "Path to .jmx test plan." },
                     "runName": { "type": "string", "description": "Optional label prefix for runId." },
                     "executionTarget": { "type": "string", "enum": ["local", "remote"], "description": "Where load traffic originates from: 'local' (this machine) or 'remote' (configured remote worker server). Defaults to JMETER_MCP_EXECUTION_MODE." },
+                    "engineMode": { "type": "string", "enum": ["embedded", "external"], "description": "Which JMeter engine runs the test: 'embedded' (bundled JMeter 5.6.3) or 'external' (local installed JMeter via JMETER_BIN / JMETER_HOME / PATH, supports third-party plugins). Defaults to JMETER_MCP_ENGINE." },
                     "jmeterProperties": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional -J key=value runtime property overrides." },
                     "maxHeapMb": { "type": "integer", "description": "Child JVM -Xmx heap size in MB (default 512, max 4096).", "default": 512 }
                   },
@@ -425,7 +428,8 @@ public final class JMeterMcpServerMain {
                             optStr(a, "runName"),
                             optStringMap(a, "jmeterProperties"),
                             optNullableInt(a, "maxHeapMb"),
-                            optStr(a, "executionTarget"));
+                            optStr(a, "executionTarget"),
+                            optStr(a, "engineMode"));
                 }));
 
         // 9. get_execution_config

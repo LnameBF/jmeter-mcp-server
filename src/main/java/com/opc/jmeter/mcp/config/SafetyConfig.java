@@ -47,6 +47,8 @@ public final class SafetyConfig {
     private final boolean allowScripting;
     private final String externalJmeterHome;
     private final String externalJmeterBin;
+    private final String embeddedJmeterHome;
+    private final String engineMode;
     private final String defaultExecutionMode;
     private final String remoteWorkerUrl;
     private final String remoteWorkerToken;
@@ -66,7 +68,7 @@ public final class SafetyConfig {
             String externalJmeterBin) {
         this(workspaceRoot, runsDir, allowAnyPath, allowedHosts, blockedHosts, maxThreads,
                 maxDurationSeconds, allowScripting, externalJmeterHome, externalJmeterBin,
-                "local", null, null, null, 3);
+                "local", null, null, null, 3, "embedded", null);
     }
 
     public SafetyConfig(
@@ -85,6 +87,30 @@ public final class SafetyConfig {
             String remoteWorkerToken,
             String serverApiKey,
             int maxConcurrentRuns) {
+        this(workspaceRoot, runsDir, allowAnyPath, allowedHosts, blockedHosts, maxThreads,
+                maxDurationSeconds, allowScripting, externalJmeterHome, externalJmeterBin,
+                defaultExecutionMode, remoteWorkerUrl, remoteWorkerToken, serverApiKey,
+                maxConcurrentRuns, "embedded", null);
+    }
+
+    public SafetyConfig(
+            Path workspaceRoot,
+            Path runsDir,
+            boolean allowAnyPath,
+            List<String> allowedHosts,
+            List<String> blockedHosts,
+            int maxThreads,
+            int maxDurationSeconds,
+            boolean allowScripting,
+            String externalJmeterHome,
+            String externalJmeterBin,
+            String defaultExecutionMode,
+            String remoteWorkerUrl,
+            String remoteWorkerToken,
+            String serverApiKey,
+            int maxConcurrentRuns,
+            String engineMode,
+            String embeddedJmeterHome) {
         this.workspaceRoot = workspaceRoot.toAbsolutePath().normalize();
         this.runsDir = runsDir.toAbsolutePath().normalize();
         this.allowAnyPath = allowAnyPath;
@@ -93,8 +119,15 @@ public final class SafetyConfig {
         this.maxThreads = maxThreads;
         this.maxDurationSeconds = maxDurationSeconds;
         this.allowScripting = allowScripting;
-        this.externalJmeterHome = externalJmeterHome;
-        this.externalJmeterBin = externalJmeterBin;
+        this.externalJmeterHome = trimOrNull(externalJmeterHome);
+        this.externalJmeterBin = trimOrNull(externalJmeterBin);
+        this.embeddedJmeterHome = trimOrNull(embeddedJmeterHome);
+        String eng = engineMode != null ? engineMode.trim().toLowerCase(Locale.ROOT) : "embedded";
+        if (!"embedded".equals(eng) && !"external".equals(eng)) {
+            throw new IllegalArgumentException(
+                    "Invalid JMETER_MCP_ENGINE: '" + engineMode + "' (expected 'embedded' or 'external')");
+        }
+        this.engineMode = eng;
         String mode = defaultExecutionMode != null ? defaultExecutionMode.trim().toLowerCase(Locale.ROOT) : "local";
         if (!"local".equals(mode) && !"remote".equals(mode)) {
             throw new IllegalArgumentException(
@@ -128,6 +161,11 @@ public final class SafetyConfig {
 
         String jmeterHome = trimOrNull(env.get("JMETER_HOME"));
         String jmeterBin = trimOrNull(env.get("JMETER_BIN"));
+        String embeddedHome = trimOrNull(env.get("JMETER_MCP_JMETER_HOME"));
+        String engineEnv = trimOrNull(env.get("JMETER_MCP_ENGINE"));
+        boolean useLocalShortcut = parseBool(env.get("JMETER_MCP_USE_LOCAL_JMETER"), false);
+        String resolvedEngine = engineEnv != null ? engineEnv : (useLocalShortcut ? "external" : "embedded");
+
         String execMode = trimOrNull(env.get("JMETER_MCP_EXECUTION_MODE"));
         String remoteUrl = trimOrNull(env.get("JMETER_MCP_REMOTE_WORKER_URL"));
         String remoteToken = trimOrNull(env.get("JMETER_MCP_REMOTE_WORKER_TOKEN"));
@@ -149,7 +187,9 @@ public final class SafetyConfig {
                 remoteUrl,
                 remoteToken,
                 apiKey,
-                maxConcurrent
+                maxConcurrent,
+                resolvedEngine,
+                embeddedHome
         );
     }
 
@@ -260,6 +300,60 @@ public final class SafetyConfig {
 
     public String getExternalJmeterBin() {
         return externalJmeterBin;
+    }
+
+    public String getEmbeddedJmeterHome() {
+        return embeddedJmeterHome;
+    }
+
+    public String getEngineMode() {
+        return engineMode;
+    }
+
+    /**
+     * Resolves the local external JMeter CLI executable from {@code JMETER_BIN},
+     * {@code JMETER_HOME/bin/jmeter[.bat]}, or {@code PATH}. Returns {@code null} if not found.
+     */
+    public Path resolveExternalJmeterBin() {
+        boolean isWin = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+        if (externalJmeterBin != null) {
+            Path p = Path.of(externalJmeterBin).toAbsolutePath().normalize();
+            if (Files.isRegularFile(p)) {
+                return p;
+            }
+        }
+        if (externalJmeterHome != null) {
+            Path binDir = Path.of(externalJmeterHome).toAbsolutePath().normalize().resolve("bin");
+            Path candidate = binDir.resolve(isWin ? "jmeter.bat" : "jmeter");
+            if (Files.isRegularFile(candidate)) {
+                return candidate;
+            }
+            Path alt = binDir.resolve(isWin ? "jmeter.cmd" : "jmeter.sh");
+            if (Files.isRegularFile(alt)) {
+                return alt;
+            }
+        }
+        String pathEnv = System.getenv("PATH");
+        if (pathEnv != null && !pathEnv.isBlank()) {
+            String sep = System.getProperty("path.separator", isWin ? ";" : ":");
+            String[] names = isWin ? new String[]{"jmeter.bat", "jmeter.cmd", "jmeter.exe"} : new String[]{"jmeter"};
+            for (String dir : pathEnv.split(java.util.regex.Pattern.quote(sep))) {
+                if (dir == null || dir.isBlank()) {
+                    continue;
+                }
+                for (String name : names) {
+                    try {
+                        Path candidate = Path.of(dir.trim()).resolve(name);
+                        if (Files.isRegularFile(candidate)) {
+                            return candidate.toAbsolutePath().normalize();
+                        }
+                    } catch (Exception ignored) {
+                        // skip invalid PATH segment
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     public String getDefaultExecutionMode() {

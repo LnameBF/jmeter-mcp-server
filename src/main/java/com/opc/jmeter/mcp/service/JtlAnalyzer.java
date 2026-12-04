@@ -114,7 +114,7 @@ public final class JtlAnalyzer {
     }
 
     public Map<String, Object> generateHtmlReport(String jtlPath, String outputDir) throws IOException {
-        JMeterBootstrap.ensureInitialized(safetyConfig.getExternalJmeterHome());
+        JMeterBootstrap.ensureInitialized(safetyConfig.getEmbeddedJmeterHome());
         Path jtlFile = safetyConfig.resolvePath(jtlPath);
         if (!Files.isRegularFile(jtlFile)) {
             throw new IllegalArgumentException("JTL file not found: " + jtlFile);
