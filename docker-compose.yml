@@ -1,0 +1,35 @@
+services:
+  jmeter-remote-worker:
+    build: .
+    image: jmeter-mcp-server:latest
+    container_name: jmeter-remote-worker
+    command: ["--mode=worker-server", "--host=0.0.0.0", "--port=8090"]
+    ports:
+      - "8090:8090"
+    environment:
+      # REQUIRED when binding 0.0.0.0 — replace with a strong random token
+      JMETER_MCP_API_KEY: "${JMETER_MCP_API_KEY:-change-me-strong-secret-token}"
+      # Strongly recommended: restrict which target hosts this worker may send load to
+      JMETER_MCP_ALLOWED_HOSTS: "${JMETER_MCP_ALLOWED_HOSTS:-}"
+      JMETER_MCP_BLOCKED_HOSTS: "${JMETER_MCP_BLOCKED_HOSTS:-169.254.169.254}"
+      JMETER_MCP_MAX_THREADS: "${JMETER_MCP_MAX_THREADS:-300}"
+      JMETER_MCP_MAX_DURATION_SEC: "${JMETER_MCP_MAX_DURATION_SEC:-900}"
+      JMETER_MCP_MAX_CONCURRENT_RUNS: "${JMETER_MCP_MAX_CONCURRENT_RUNS:-2}"
+      JMETER_MCP_ALLOW_SCRIPTING: "false"
+    volumes:
+      - jmeter_worker_data:/workspace
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+          cpus: "2.0"
+    pids_limit: 512
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8090/healthz || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+
+volumes:
+  jmeter_worker_data:

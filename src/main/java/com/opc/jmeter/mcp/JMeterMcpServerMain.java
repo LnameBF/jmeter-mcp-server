@@ -14,6 +14,7 @@ import org.slf4j.LoggerFactory;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.opc.jmeter.mcp.config.SafetyConfig;
+import com.opc.jmeter.mcp.remote.RemoteWorkerServer;
 import com.opc.jmeter.mcp.runtime.JMeterBootstrap;
 import com.opc.jmeter.mcp.service.ExecutionManager;
 import com.opc.jmeter.mcp.service.JmxService;
@@ -45,7 +46,32 @@ public final class JMeterMcpServerMain {
     public static final String SERVER_NAME = "jmeter-mcp-server";
     public static final String SERVER_VERSION = "0.1.0";
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
+        String mode = System.getenv("JMETER_MCP_MODE");
+        String host = System.getenv("JMETER_MCP_WORKER_HOST");
+        int port = parseIntEnv("JMETER_MCP_WORKER_PORT", 8090);
+
+        for (int i = 0; i < args.length; i++) {
+            if ("--mode".equals(args[i]) && i + 1 < args.length) {
+                mode = args[++i];
+            } else if (args[i].startsWith("--mode=")) {
+                mode = args[i].substring("--mode=".length());
+            } else if ("--host".equals(args[i]) && i + 1 < args.length) {
+                host = args[++i];
+            } else if (args[i].startsWith("--host=")) {
+                host = args[i].substring("--host=".length());
+            } else if ("--port".equals(args[i]) && i + 1 < args.length) {
+                port = Integer.parseInt(args[++i]);
+            } else if (args[i].startsWith("--port=")) {
+                port = Integer.parseInt(args[i].substring("--port=".length()));
+            }
+        }
+
+        if ("worker-server".equalsIgnoreCase(mode)) {
+            startRemoteWorkerServerMode(host != null ? host : "0.0.0.0", port);
+            return;
+        }
+
         // Protect MCP stdio JSON-RPC framing from any JMeter/plugin System.out writes
         PrintStream mcpStdout = JMeterBootstrap.captureOriginalStdoutAndRedirect();
 
@@ -53,10 +79,12 @@ public final class JMeterMcpServerMain {
         JMeterBootstrap.ensureInitialized(safetyConfig.getExternalJmeterHome());
 
         McpSyncServer server = startServer(System.in, mcpStdout, safetyConfig);
-        log.info("{} v{} ready on stdio (workspace={}, maxThreads={}, maxDurationSec={}, allowScripting={})",
+        log.info("{} v{} ready on stdio (workspace={}, defaultExecutionMode={}, remoteWorker={}, maxThreads={}, maxDurationSec={}, allowScripting={})",
                 SERVER_NAME,
                 SERVER_VERSION,
                 safetyConfig.getWorkspaceRoot(),
+                safetyConfig.getDefaultExecutionMode(),
+                safetyConfig.getRemoteWorkerUrl() != null ? safetyConfig.getRemoteWorkerUrl() : "none",
                 safetyConfig.getMaxThreads(),
                 safetyConfig.getMaxDurationSeconds(),
                 safetyConfig.isAllowScripting());
@@ -68,6 +96,26 @@ public final class JMeterMcpServerMain {
                 // shutdown
             }
         }, "mcp-server-shutdown"));
+    }
+
+    private static void startRemoteWorkerServerMode(String host, int port) throws Exception {
+        SafetyConfig safetyConfig = SafetyConfig.fromEnv();
+        JMeterBootstrap.ensureInitialized(safetyConfig.getExternalJmeterHome());
+        JmxService jmxService = new JmxService(safetyConfig);
+        ExecutionManager executionManager = new ExecutionManager(safetyConfig, jmxService);
+        boolean allowUnauth = Boolean.parseBoolean(System.getenv("JMETER_MCP_ALLOW_UNAUTHENTICATED_WORKER"));
+
+        RemoteWorkerServer workerServer = new RemoteWorkerServer(host, port, safetyConfig, executionManager, allowUnauth);
+        workerServer.start();
+        Runtime.getRuntime().addShutdownHook(new Thread(workerServer::stop, "remote-worker-shutdown"));
+    }
+
+    private static int parseIntEnv(String key, int def) {
+        String raw = System.getenv(key);
+        if (raw == null || raw.isBlank()) {
+            return def;
+        }
+        return Integer.parseInt(raw.trim());
     }
 
     public static McpSyncServer startServer(InputStream in, OutputStream out, SafetyConfig safetyConfig) {
@@ -356,13 +404,14 @@ public final class JMeterMcpServerMain {
         // 8. start_test_run
         specs.add(tool(mapper,
                 "start_test_run",
-                "Start an asynchronous JMeter load test in an isolated child JVM process. Returns runId immediately; poll progress via get_test_status.",
+                "Start an asynchronous JMeter load test either locally (isolated child JVM sending traffic from this machine) or remotely (dispatched to configured RemoteWorkerServer). Returns runId immediately; poll progress via get_test_status.",
                 """
                 {
                   "type": "object",
                   "properties": {
                     "jmxPath": { "type": "string", "description": "Path to .jmx test plan." },
                     "runName": { "type": "string", "description": "Optional label prefix for runId." },
+                    "executionTarget": { "type": "string", "enum": ["local", "remote"], "description": "Where load traffic originates from: 'local' (this machine) or 'remote' (configured remote worker server). Defaults to JMETER_MCP_EXECUTION_MODE." },
                     "jmeterProperties": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional -J key=value runtime property overrides." },
                     "maxHeapMb": { "type": "integer", "description": "Child JVM -Xmx heap size in MB (default 512, max 4096).", "default": 512 }
                   },
@@ -375,8 +424,21 @@ public final class JMeterMcpServerMain {
                             reqStr(a, "jmxPath"),
                             optStr(a, "runName"),
                             optStringMap(a, "jmeterProperties"),
-                            optNullableInt(a, "maxHeapMb"));
+                            optNullableInt(a, "maxHeapMb"),
+                            optStr(a, "executionTarget"));
                 }));
+
+        // 9. get_execution_config
+        specs.add(tool(mapper,
+                "get_execution_config",
+                "Inspect active MCP execution configuration: defaultExecutionMode (local vs remote), safety guardrails, and remote worker server health.",
+                """
+                {
+                  "type": "object",
+                  "properties": {}
+                }
+                """,
+                req -> executionManager.getExecutionConfig()));
 
         // 9. get_test_status
         specs.add(tool(mapper,

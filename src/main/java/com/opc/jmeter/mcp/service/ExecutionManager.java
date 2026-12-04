@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -20,18 +21,23 @@ import java.util.stream.Stream;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
 import com.opc.jmeter.mcp.config.SafetyConfig;
+import com.opc.jmeter.mcp.remote.RemoteWorkerClient;
 import com.opc.jmeter.mcp.runtime.JMeterBootstrap;
 import com.opc.jmeter.mcp.worker.JMeterWorkerMain;
 
 /**
- * Manages asynchronous JMeter load test executions in isolated child JVM processes.
+ * Manages asynchronous JMeter load test executions either in isolated local child JVM
+ * processes ({@code executionTarget="local"}) or dispatched to a remote
+ * {@link com.opc.jmeter.mcp.remote.RemoteWorkerServer} ({@code executionTarget="remote"}).
  */
 public final class ExecutionManager {
 
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER = new ObjectMapper().enable(SerializationFeature.INDENT_OUTPUT);
     private static final DateTimeFormatter RUN_TS = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")
             .withZone(ZoneOffset.UTC);
+    private static final String REMOTE_META_FILE = "remote-meta.json";
 
     private final SafetyConfig safetyConfig;
     private final JmxService jmxService;
@@ -60,16 +66,46 @@ public final class ExecutionManager {
             String runName,
             Map<String, String> jmeterProperties,
             Integer maxHeapMb) throws IOException {
+        return startTestRun(jmxPath, runName, jmeterProperties, maxHeapMb, null);
+    }
+
+    public Map<String, Object> startTestRun(
+            String jmxPath,
+            String runName,
+            Map<String, String> jmeterProperties,
+            Integer maxHeapMb,
+            String executionTarget) throws IOException {
         Path jmxFile = safetyConfig.resolvePath(jmxPath);
         if (!Files.isRegularFile(jmxFile)) {
             throw new IllegalArgumentException("JMX file not found: " + jmxFile);
         }
 
-        // Enforce all safety rules (hosts, max threads, max duration, scripting policy) BEFORE spawning
+        // Enforce safety rules (hosts, max threads, max duration, scripting policy) BEFORE launching
         jmxService.validateJmxFileSafety(jmxFile, true);
 
+        String target = resolveExecutionTarget(executionTarget);
+        if ("remote".equals(target)) {
+            return startRemoteTestRun(jmxFile, runName, jmeterProperties, maxHeapMb);
+        }
+        return startLocalTestRun(jmxFile, runName, jmeterProperties, maxHeapMb);
+    }
+
+    private Map<String, Object> startLocalTestRun(
+            Path jmxFile,
+            String runName,
+            Map<String, String> jmeterProperties,
+            Integer maxHeapMb) throws IOException {
+        long aliveCount = activeRuns.values().stream().filter(r -> r.process().isAlive()).count();
+        if (aliveCount >= safetyConfig.getMaxConcurrentRuns()) {
+            throw new IllegalStateException(
+                    "Max concurrent runs (" + safetyConfig.getMaxConcurrentRuns()
+                            + ") reached. Stop or wait for an existing run before starting another.");
+        }
+
         Path runsRoot = safetyConfig.ensureRunsDir();
-        String safePrefix = sanitizeName(runName != null && !runName.isBlank() ? runName : stripExt(jmxFile.getFileName().toString()));
+        String safePrefix = sanitizeName(runName != null && !runName.isBlank()
+                ? runName
+                : stripExt(jmxFile.getFileName().toString()));
         String runId = safePrefix + "-" + RUN_TS.format(Instant.now()) + "-" + UUID.randomUUID().toString().substring(0, 6);
 
         Path runDir = runsRoot.resolve(runId);
@@ -125,6 +161,7 @@ public final class ExecutionManager {
 
         Map<String, Object> res = new LinkedHashMap<>();
         res.put("runId", runId);
+        res.put("executionTarget", "local");
         res.put("state", "STARTING");
         res.put("pid", proc.pid());
         res.put("jmxPath", jmxFile.toString());
@@ -132,6 +169,37 @@ public final class ExecutionManager {
         res.put("statusPath", statusFile.toString());
         res.put("logPath", logFile.toString());
         res.put("startedAt", startedAt.toString());
+        return res;
+    }
+
+    private Map<String, Object> startRemoteTestRun(
+            Path jmxFile,
+            String runName,
+            Map<String, String> jmeterProperties,
+            Integer maxHeapMb) throws IOException {
+        RemoteWorkerClient client = createRemoteClient(safetyConfig.getRemoteWorkerUrl());
+        Map<String, Object> remoteStarted = client.startRemoteRun(jmxFile, runName, jmeterProperties, maxHeapMb);
+        String remoteRunId = String.valueOf(remoteStarted.get("runId"));
+
+        Path runsRoot = safetyConfig.ensureRunsDir();
+        Path localRunDir = runsRoot.resolve(sanitizeRunId(remoteRunId));
+        Files.createDirectories(localRunDir);
+
+        Map<String, Object> meta = new LinkedHashMap<>();
+        meta.put("executionTarget", "remote");
+        meta.put("remoteRunId", remoteRunId);
+        meta.put("remoteWorkerUrl", client.getBaseUrl());
+        meta.put("localJmxPath", jmxFile.toString());
+        meta.put("startedAt", Instant.now().toString());
+        MAPPER.writeValue(localRunDir.resolve(REMOTE_META_FILE).toFile(), meta);
+
+        Map<String, Object> res = new LinkedHashMap<>(remoteStarted);
+        res.put("runId", remoteRunId);
+        res.put("executionTarget", "remote");
+        res.put("remoteWorkerUrl", client.getBaseUrl());
+        res.put("jmxPath", jmxFile.toString());
+        res.put("jtlPath", localRunDir.resolve("results.jtl").toString());
+        res.put("jtlSynced", false);
         return res;
     }
 
@@ -145,12 +213,18 @@ public final class ExecutionManager {
             throw new IllegalArgumentException("Test run not found: " + runId);
         }
 
+        Path remoteMetaFile = runDir.resolve(REMOTE_META_FILE);
+        if (Files.isRegularFile(remoteMetaFile)) {
+            return getRemoteRunStatus(runId, runDir, remoteMetaFile);
+        }
+
         Path statusFile = runDir.resolve("status.json");
         Path logFile = runDir.resolve("worker.log");
         Path jtlFile = runDir.resolve("results.jtl");
 
         Map<String, Object> status = new LinkedHashMap<>();
         status.put("runId", runId);
+        status.put("executionTarget", "local");
 
         if (Files.isRegularFile(statusFile)) {
             Map<String, Object> fileStatus = MAPPER.readValue(statusFile.toFile(), new TypeReference<>() {
@@ -187,6 +261,36 @@ public final class ExecutionManager {
         return status;
     }
 
+    private Map<String, Object> getRemoteRunStatus(String runId, Path runDir, Path remoteMetaFile) throws IOException {
+        Map<String, Object> meta = MAPPER.readValue(remoteMetaFile.toFile(), new TypeReference<>() {
+        });
+        String remoteRunId = String.valueOf(meta.get("remoteRunId"));
+        String remoteUrl = String.valueOf(meta.get("remoteWorkerUrl"));
+        RemoteWorkerClient client = createRemoteClient(remoteUrl);
+
+        Map<String, Object> remoteStatus = client.getRemoteStatus(remoteRunId);
+        Path localJtl = runDir.resolve("results.jtl");
+
+        String state = String.valueOf(remoteStatus.get("state"));
+        boolean terminal = "COMPLETED".equals(state) || "STOPPED".equals(state) || "FAILED".equals(state);
+        boolean jtlSynced = Files.isRegularFile(localJtl) && Files.size(localJtl) > 0;
+        if (terminal && !jtlSynced) {
+            jtlSynced = client.downloadRemoteJtl(remoteRunId, localJtl);
+        }
+
+        Map<String, Object> merged = new LinkedHashMap<>(remoteStatus);
+        merged.put("runId", runId);
+        merged.put("executionTarget", "remote");
+        merged.put("remoteWorkerUrl", remoteUrl);
+        merged.put("jtlPath", localJtl.toString());
+        merged.put("jtlExists", Files.isRegularFile(localJtl));
+        merged.put("jtlSynced", jtlSynced);
+        if (Files.isRegularFile(localJtl)) {
+            merged.put("jtlSizeBytes", Files.size(localJtl));
+        }
+        return merged;
+    }
+
     public Map<String, Object> listTestRuns(int limit) throws IOException {
         int max = limit > 0 ? Math.min(limit, 100) : 20;
         Path runsRoot = safetyConfig.getRunsDir();
@@ -195,6 +299,7 @@ public final class ExecutionManager {
             List<Path> dirs;
             try (Stream<Path> s = Files.list(runsRoot)) {
                 dirs = s.filter(Files::isDirectory)
+                        .filter(p -> !p.getFileName().toString().startsWith("_"))
                         .sorted(Comparator.comparing((Path p) -> p.toFile().lastModified()).reversed())
                         .limit(max)
                         .toList();
@@ -214,12 +319,26 @@ public final class ExecutionManager {
         }
         Map<String, Object> res = new LinkedHashMap<>();
         res.put("runsDir", runsRoot.toString());
+        res.put("defaultExecutionMode", safetyConfig.getDefaultExecutionMode());
+        res.put("remoteWorkerConfigured", safetyConfig.getRemoteWorkerUrl() != null);
         res.put("count", runs.size());
         res.put("runs", runs);
         return res;
     }
 
     public Map<String, Object> stopTestRun(String runId, boolean force) throws IOException {
+        Path runDir = safetyConfig.getRunsDir().resolve(sanitizeRunId(runId));
+        Path remoteMetaFile = runDir.resolve(REMOTE_META_FILE);
+        if (Files.isRegularFile(remoteMetaFile)) {
+            Map<String, Object> meta = MAPPER.readValue(remoteMetaFile.toFile(), new TypeReference<>() {
+            });
+            String remoteRunId = String.valueOf(meta.get("remoteRunId"));
+            String remoteUrl = String.valueOf(meta.get("remoteWorkerUrl"));
+            RemoteWorkerClient client = createRemoteClient(remoteUrl);
+            client.stopRemoteRun(remoteRunId, force);
+            return getRemoteRunStatus(runId, runDir, remoteMetaFile);
+        }
+
         ActiveRun active = activeRuns.get(runId);
         if (active == null) {
             throw new IllegalArgumentException("No active in-session run found for runId: " + runId);
@@ -250,6 +369,35 @@ public final class ExecutionManager {
         return status;
     }
 
+    public Map<String, Object> getExecutionConfig() {
+        Map<String, Object> cfg = new LinkedHashMap<>();
+        cfg.put("defaultExecutionMode", safetyConfig.getDefaultExecutionMode());
+        cfg.put("workspaceRoot", safetyConfig.getWorkspaceRoot().toString());
+        cfg.put("runsDir", safetyConfig.getRunsDir().toString());
+        cfg.put("maxThreads", safetyConfig.getMaxThreads());
+        cfg.put("maxDurationSeconds", safetyConfig.getMaxDurationSeconds());
+        cfg.put("maxConcurrentRuns", safetyConfig.getMaxConcurrentRuns());
+        cfg.put("allowScripting", safetyConfig.isAllowScripting());
+        cfg.put("allowedHosts", safetyConfig.getAllowedHosts());
+        cfg.put("blockedHosts", safetyConfig.getBlockedHosts());
+
+        String remoteUrl = safetyConfig.getRemoteWorkerUrl();
+        cfg.put("remoteWorkerConfigured", remoteUrl != null);
+        if (remoteUrl != null) {
+            cfg.put("remoteWorkerUrl", remoteUrl);
+            try {
+                cfg.put("remoteWorkerHealth", createRemoteClient(remoteUrl).checkHealth());
+            } catch (Exception e) {
+                cfg.put("remoteWorkerHealth", Map.of("status", "unreachable", "error", e.getMessage()));
+            }
+        }
+        return cfg;
+    }
+
+    public Path resolveLocalJtlFile(String runId) {
+        return safetyConfig.getRunsDir().resolve(sanitizeRunId(runId)).resolve("results.jtl");
+    }
+
     public void shutdownAllWorkers() {
         for (ActiveRun run : activeRuns.values()) {
             Process p = run.process();
@@ -257,6 +405,25 @@ public final class ExecutionManager {
                 p.destroy();
             }
         }
+    }
+
+    private String resolveExecutionTarget(String requested) {
+        String target = (requested == null || requested.isBlank())
+                ? safetyConfig.getDefaultExecutionMode()
+                : requested.trim().toLowerCase(Locale.ROOT);
+        if (!"local".equals(target) && !"remote".equals(target)) {
+            throw new IllegalArgumentException(
+                    "Invalid executionTarget: '" + requested + "' (expected 'local' or 'remote')");
+        }
+        return target;
+    }
+
+    private RemoteWorkerClient createRemoteClient(String url) {
+        if (url == null || url.isBlank()) {
+            throw new IllegalStateException(
+                    "executionTarget='remote' requires JMETER_MCP_REMOTE_WORKER_URL to be configured.");
+        }
+        return new RemoteWorkerClient(url, safetyConfig.getRemoteWorkerToken());
     }
 
     private static String resolveJavaExecutable() {
@@ -277,7 +444,7 @@ public final class ExecutionManager {
     }
 
     private static String sanitizeRunId(String runId) {
-        if (runId.contains("..") || runId.contains("/") || runId.contains("\\")) {
+        if (runId == null || runId.isBlank() || runId.contains("..") || runId.contains("/") || runId.contains("\\")) {
             throw new SecurityException("Invalid runId: " + runId);
         }
         return runId;

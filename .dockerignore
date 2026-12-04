@@ -1,0 +1,9 @@
+.git/
+.gradle/
+build/
+.idea/
+runs/
+report/
+report-output/
+*.jtl
+*.log

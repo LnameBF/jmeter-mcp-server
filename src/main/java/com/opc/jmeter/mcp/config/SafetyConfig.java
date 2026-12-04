@@ -47,6 +47,11 @@ public final class SafetyConfig {
     private final boolean allowScripting;
     private final String externalJmeterHome;
     private final String externalJmeterBin;
+    private final String defaultExecutionMode;
+    private final String remoteWorkerUrl;
+    private final String remoteWorkerToken;
+    private final String serverApiKey;
+    private final int maxConcurrentRuns;
 
     public SafetyConfig(
             Path workspaceRoot,
@@ -59,6 +64,27 @@ public final class SafetyConfig {
             boolean allowScripting,
             String externalJmeterHome,
             String externalJmeterBin) {
+        this(workspaceRoot, runsDir, allowAnyPath, allowedHosts, blockedHosts, maxThreads,
+                maxDurationSeconds, allowScripting, externalJmeterHome, externalJmeterBin,
+                "local", null, null, null, 3);
+    }
+
+    public SafetyConfig(
+            Path workspaceRoot,
+            Path runsDir,
+            boolean allowAnyPath,
+            List<String> allowedHosts,
+            List<String> blockedHosts,
+            int maxThreads,
+            int maxDurationSeconds,
+            boolean allowScripting,
+            String externalJmeterHome,
+            String externalJmeterBin,
+            String defaultExecutionMode,
+            String remoteWorkerUrl,
+            String remoteWorkerToken,
+            String serverApiKey,
+            int maxConcurrentRuns) {
         this.workspaceRoot = workspaceRoot.toAbsolutePath().normalize();
         this.runsDir = runsDir.toAbsolutePath().normalize();
         this.allowAnyPath = allowAnyPath;
@@ -69,6 +95,16 @@ public final class SafetyConfig {
         this.allowScripting = allowScripting;
         this.externalJmeterHome = externalJmeterHome;
         this.externalJmeterBin = externalJmeterBin;
+        String mode = defaultExecutionMode != null ? defaultExecutionMode.trim().toLowerCase(Locale.ROOT) : "local";
+        if (!"local".equals(mode) && !"remote".equals(mode)) {
+            throw new IllegalArgumentException(
+                    "Invalid JMETER_MCP_EXECUTION_MODE: '" + defaultExecutionMode + "' (expected 'local' or 'remote')");
+        }
+        this.defaultExecutionMode = mode;
+        this.remoteWorkerUrl = trimTrailingSlash(trimOrNull(remoteWorkerUrl));
+        this.remoteWorkerToken = trimOrNull(remoteWorkerToken);
+        this.serverApiKey = trimOrNull(serverApiKey);
+        this.maxConcurrentRuns = Math.max(1, maxConcurrentRuns);
     }
 
     public static SafetyConfig fromEnv() {
@@ -92,6 +128,11 @@ public final class SafetyConfig {
 
         String jmeterHome = trimOrNull(env.get("JMETER_HOME"));
         String jmeterBin = trimOrNull(env.get("JMETER_BIN"));
+        String execMode = trimOrNull(env.get("JMETER_MCP_EXECUTION_MODE"));
+        String remoteUrl = trimOrNull(env.get("JMETER_MCP_REMOTE_WORKER_URL"));
+        String remoteToken = trimOrNull(env.get("JMETER_MCP_REMOTE_WORKER_TOKEN"));
+        String apiKey = trimOrNull(env.get("JMETER_MCP_API_KEY"));
+        int maxConcurrent = parseInt(env.get("JMETER_MCP_MAX_CONCURRENT_RUNS"), 3);
 
         return new SafetyConfig(
                 workspace,
@@ -103,7 +144,12 @@ public final class SafetyConfig {
                 maxDurationSec,
                 allowScripting,
                 jmeterHome,
-                jmeterBin
+                jmeterBin,
+                execMode != null ? execMode : "local",
+                remoteUrl,
+                remoteToken,
+                apiKey,
+                maxConcurrent
         );
     }
 
@@ -214,6 +260,37 @@ public final class SafetyConfig {
 
     public String getExternalJmeterBin() {
         return externalJmeterBin;
+    }
+
+    public String getDefaultExecutionMode() {
+        return defaultExecutionMode;
+    }
+
+    public String getRemoteWorkerUrl() {
+        return remoteWorkerUrl;
+    }
+
+    public String getRemoteWorkerToken() {
+        return remoteWorkerToken;
+    }
+
+    public String getServerApiKey() {
+        return serverApiKey;
+    }
+
+    public int getMaxConcurrentRuns() {
+        return maxConcurrentRuns;
+    }
+
+    private static String trimTrailingSlash(String url) {
+        if (url == null) {
+            return null;
+        }
+        String u = url;
+        while (u.endsWith("/")) {
+            u = u.substring(0, u.length() - 1);
+        }
+        return u;
     }
 
     private static boolean hostMatches(String host, String pattern) {

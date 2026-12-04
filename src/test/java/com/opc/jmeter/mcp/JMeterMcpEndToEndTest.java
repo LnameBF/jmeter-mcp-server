@@ -3,6 +3,7 @@ package com.opc.jmeter.mcp;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.BufferedReader;
@@ -28,6 +29,8 @@ import org.junit.jupiter.api.io.TempDir;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.opc.jmeter.mcp.config.SafetyConfig;
+import com.opc.jmeter.mcp.remote.RemoteWorkerClient;
+import com.opc.jmeter.mcp.remote.RemoteWorkerServer;
 import com.opc.jmeter.mcp.service.ExecutionManager;
 import com.opc.jmeter.mcp.service.JmxService;
 import com.opc.jmeter.mcp.service.JmxService.HttpRequestSpec;
@@ -274,7 +277,7 @@ class JMeterMcpEndToEndTest {
             writer.flush();
             JsonNode listResp = JSON.readTree(reader.readLine());
             JsonNode tools = listResp.path("result").path("tools");
-            assertEquals(14, tools.size());
+            assertEquals(15, tools.size());
 
             // 4. tools/call -> inspect_jmx
             writer.write("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect_jmx\",\"arguments\":{\"jmxPath\":\"plans/mcp.jmx\"}}}\n");
@@ -286,6 +289,90 @@ class JMeterMcpEndToEndTest {
             assertTrue(text.contains("HTTPSamplerProxy"));
         } finally {
             server.closeGracefully();
+        }
+    }
+
+    @Test
+    void remoteWorkerServerDispatchAuthAndAutoJtlSync(@TempDir Path tempDir) throws Exception {
+        Path serverDir = tempDir.resolve("remote-worker");
+        Path clientDir = tempDir.resolve("local-client");
+        Files.createDirectories(serverDir);
+        Files.createDirectories(clientDir);
+
+        String apiKey = "secret-worker-token-123";
+        SafetyConfig serverCfg = new SafetyConfig(
+                serverDir, serverDir.resolve("runs"), false,
+                List.of("127.0.0.1", "localhost"), List.of(),
+                50, 120, false, null, null,
+                "local", null, null, apiKey, 3);
+        JmxService serverJmx = new JmxService(serverCfg);
+        ExecutionManager serverExec = new ExecutionManager(serverCfg, serverJmx);
+
+        RemoteWorkerServer workerServer = new RemoteWorkerServer("127.0.0.1", 0, serverCfg, serverExec, false);
+        InetSocketAddress bound = workerServer.start();
+        String workerUrl = "http://127.0.0.1:" + bound.getPort();
+
+        try {
+            // 1. Verify wrong Bearer token is rejected with 401
+            RemoteWorkerClient badClient = new RemoteWorkerClient(workerUrl, "wrong-token");
+            IOException authErr = assertThrows(IOException.class, () -> badClient.getRemoteStatus("nonexistent"));
+            assertTrue(authErr.getMessage().contains("401"), "Expected 401 error, got: " + authErr.getMessage());
+
+            // 2. Configure local client with default=local + remote worker URL & valid token
+            SafetyConfig clientCfg = new SafetyConfig(
+                    clientDir, clientDir.resolve("runs"), false,
+                    List.of("127.0.0.1", "localhost"), List.of(),
+                    50, 120, false, null, null,
+                    "local", workerUrl, apiKey, null, 3);
+            JmxService clientJmx = new JmxService(clientCfg);
+            ExecutionManager clientExec = new ExecutionManager(clientCfg, clientJmx);
+            JtlAnalyzer clientAnalyzer = new JtlAnalyzer(clientCfg);
+
+            // Check execution config reports healthy remote worker
+            Map<String, Object> execCfg = clientExec.getExecutionConfig();
+            assertEquals("local", execCfg.get("defaultExecutionMode"));
+            assertEquals(true, execCfg.get("remoteWorkerConfigured"));
+            @SuppressWarnings("unchecked")
+            Map<String, Object> health = (Map<String, Object>) execCfg.get("remoteWorkerHealth");
+            assertEquals("ok", health.get("status"));
+
+            // 3. Author plan locally, dispatch with executionTarget="remote"
+            HttpRequestSpec req = new HttpRequestSpec(
+                    "Remote Login", "POST", "http://127.0.0.1:" + port + "/api/login",
+                    Map.of(), "{\"mode\":\"remote\"}", "application/json", 5000, 5000, 200, null, null);
+            clientJmx.createHttpPlan("plans/remote.jmx", "Remote Plan", "TG", 2, 0, 4, 0, null, null, false, List.of(req));
+
+            Map<String, Object> started = clientExec.startTestRun("plans/remote.jmx", "cloud", null, 256, "remote");
+            assertEquals("remote", started.get("executionTarget"));
+            String runId = started.get("runId").toString();
+
+            // 4. Poll until COMPLETED — JTL must auto-sync back into local clientDir
+            Map<String, Object> status = null;
+            long deadline = System.currentTimeMillis() + 30_000;
+            while (System.currentTimeMillis() < deadline) {
+                status = clientExec.getTestStatus(runId);
+                if ("COMPLETED".equals(status.get("state")) || "FAILED".equals(status.get("state"))) {
+                    break;
+                }
+                Thread.sleep(300);
+            }
+            assertNotNull(status);
+            assertEquals("COMPLETED", status.get("state"), "Remote status: " + status);
+            assertEquals("remote", status.get("executionTarget"));
+            assertEquals(true, status.get("jtlSynced"));
+
+            Path syncedJtl = Path.of(status.get("jtlPath").toString());
+            assertTrue(syncedJtl.startsWith(clientDir), "JTL should be synced into local client workspace");
+            assertTrue(Files.isRegularFile(syncedJtl));
+
+            // 5. Analyze synced remote JTL locally
+            Map<String, Object> analysis = clientAnalyzer.analyzeJtl(syncedJtl.toString(), 1000.0, 1.0);
+            @SuppressWarnings("unchecked")
+            Map<String, Object> overall = (Map<String, Object>) analysis.get("overall");
+            assertEquals(8, ((Number) overall.get("totalSamples")).intValue());
+            assertEquals(0.0, ((Number) overall.get("errorRatePercent")).doubleValue());
+        } finally {
+            workerServer.stop();
         }
     }
 }
